@@ -1,0 +1,5 @@
+# Runtime Python dependencies.
+# System GI bindings (python3-gi, gir1.2-ibus-1.0) are inherited via:
+#   python3 -m venv --system-site-packages .venv
+sherpa-onnx>=2.0.0
+numpy>=1.24.0

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-on-linux"
+version = "0.1.0"
+description = "Offline, real-time streaming Turkish IBus voice typing engine powered by sherpa-onnx"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "mur-labs", email = "321137695+mur-labs@users.noreply.github.com"},
+]
+keywords = ["ibus", "asr", "speech-to-text", "turkish", "sherpa-onnx", "linux", "voice-typing"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: X11 Applications",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+# PyGObject (gi) and gir1.2-ibus-1.0 are provided by system packages via
+# `python3 -m venv --system-site-packages` rather than PyPI source builds.
+dependencies = [
+    "sherpa-onnx>=2.0.0",
+    "numpy>=1.24.0",
+]
+
+[project.scripts]
+voice-on-linux = "voice_on_linux.engine:main"
+voice-on-linux-download = "voice_on_linux.downloader:main"
+voice-on-linux-ibus-xml = "voice_on_linux.ibus_xml:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["voice_on_linux*"]
+exclude = ["tests*", "models*"]

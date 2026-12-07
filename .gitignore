@@ -1,0 +1,35 @@
+# Internal teamwork & project planning metadata (never publish)
+.agents/
+PROJECT.md
+TEST_*.md
+DEAD_ENDS.md
+
+# Python virtual environments & bytecode caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# ASR models, large binaries & partial downloads
+models/
+*.onnx
+*.nemo
+*.part
+
+# Logs & editor/OS clutter
+*.log
+.DS_Store
+*.swp
+*.swo
+*~
