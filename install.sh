@@ -126,6 +126,12 @@ fi
 # Ön koşul kontrolleri (dosya sistemini değiştirmeden önce)
 missing=()
 
+# Reject --prefix paths that are clearly outside user control (e.g. /tmp, /opt, /var, /etc).
+# Legitimate use allows prefixes under $HOME or custom directories.
+if [[ "$PREFIX" == /tmp || "$PREFIX" == /opt || "$PREFIX" == /var || "$PREFIX" == /etc ]]; then
+    missing+=("--prefix must not be a system directory (/tmp, /opt, /var, /etc)")
+fi
+
 if ! command -v python3 >/dev/null 2>&1; then
     missing+=("python3 (Python >= 3.10)")
 else

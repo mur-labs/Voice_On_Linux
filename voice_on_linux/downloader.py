@@ -411,6 +411,12 @@ def _atomic_replace(
     url: str,
     local_name: str,
 ) -> None:
+    if part_path.is_symlink():
+        raise DownloadError(
+            f"Partial download path is a symlink (possible race): {part_path}",
+            url=url,
+            local_name=local_name,
+        )
     try:
         os.replace(part_path, target_path)
     except OSError as exc:

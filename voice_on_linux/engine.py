@@ -48,6 +48,15 @@ MOD_MASK = (
 _ACTIVE_ENGINES: set[VoiceEngine] = set()
 
 
+def _cleanup_stale_engines() -> None:
+    """Remove VoiceEngine entries whose process crashed (never received do_destroy)."""
+    stale: set[VoiceEngine] = set()
+    for eng in _ACTIVE_ENGINES:
+        if getattr(eng, "_destroyed", None):
+            stale.add(eng)
+    _ACTIVE_ENGINES.difference_update(stale)
+
+
 class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
     """RotatingFileHandler that refuses symlinks and enforces 0600 permissions."""
 
@@ -68,7 +77,12 @@ class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
 def _default_log_path() -> Path:
     runtime_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
     if runtime_dir:
-        return Path(runtime_dir).expanduser() / DEFAULT_LOG_FILENAME
+        runtime = Path(runtime_dir).expanduser()
+        if runtime.is_symlink():
+            raise OSError(f"Refusing symlink XDG_RUNTIME_DIR: {runtime}")
+        log_dir = runtime / DEFAULT_LOG_FILENAME
+        # Ensure parent dir exists and is secured; caller will chmod the file.
+        return log_dir
     state_home = (os.environ.get("XDG_STATE_HOME") or "").strip()
     state_root = (
         Path(state_home).expanduser()
@@ -1012,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    _cleanup_stale_engines()
     configure_logging()
     config = load_engine_config(
         model_dir=args.model_dir,

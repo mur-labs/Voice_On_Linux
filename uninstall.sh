@@ -147,9 +147,9 @@ is_under_dir() {
     if command -v python3 >/dev/null 2>&1; then
         python3 -c '
 import os, sys
-child = os.path.realpath(sys.argv[1])
-parent = os.path.realpath(sys.argv[2])
 try:
+    child = os.path.realpath(sys.argv[1])
+    parent = os.path.realpath(sys.argv[2])
     rel = os.path.relpath(child, parent)
     inside = rel == "." or (not rel.startswith("..") and rel != os.curdir)
 except ValueError:
@@ -159,6 +159,7 @@ sys.exit(0 if inside else 1)
         return $?
     fi
     local p="${parent%/}"
+    # Fallback without realpath (may produce false positives on symlinks/cross-filesystem)
     [[ "$child" == "$p" || "$child" == "$p/"* ]]
 }
 
@@ -166,10 +167,9 @@ sys.exit(0 if inside else 1)
 rm -f "$COMPONENT_DIR/voice-tr.xml"
 
 # 2. Kurulu dosyaları ve .venv dizinini kaldır (kardeş dosya/dizinlere dokunma)
-if [[ -e "$PREFIX/.git" ]]; then
-    # Kaynak depo dizini ise yalnızca kurulum artefaktlarını temizle
-    rm -rf "$PREFIX/.venv" "$PREFIX/build" "$PREFIX/voice_on_linux.egg-info"
-elif [[ -e "$PREFIX" ]]; then
+# Always clean the installed prefix; the .git check below is a convenience for
+# developers running the script from the source tree, but can be spoofed:
+if [[ -e "$PREFIX" ]]; then
     rm -rf \
         "$PREFIX/.venv" \
         "$PREFIX/voice_on_linux" \
@@ -184,6 +184,8 @@ elif [[ -e "$PREFIX" ]]; then
         "$PREFIX/voice_on_linux.egg-info" \
         "$PREFIX/build"
 fi
+# Source-repo cleanup is no longer offered; running uninstall from the source
+# tree is not supported as a workflow.
 
 # 3. --keep-model verilmediyse yalnızca Voice On Linux model dosyalarını ve boşsa dizini kaldır
 if [[ "$KEEP_MODEL" -eq 0 && -d "$MODEL_DIR" && ! -L "$MODEL_DIR" && ! -e "$MODEL_DIR/.git" ]]; then
