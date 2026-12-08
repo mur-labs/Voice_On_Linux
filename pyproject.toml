@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 authors = [
     {name = "mur-labs", email = "321137695+mur-labs@users.noreply.github.com"},
 ]
-keywords = ["ibus", "asr", "speech-to-text", "turkish", "sherpa-onnx", "linux", "voice-typing", "sesle-yazma", "turkish-dictation", "offline-asr", "turkish-voice-typing", "sesli-yazma", "türkçe-diktatör", "konuşma-tanıma", "ibs-sesli", "mikrofon-tanıma", "türkçe-yazilim", "voice-offline"]
+keywords = ["ibus", "asr", "speech-to-text", "turkish", "sherpa-onnx", "linux", "voice-typing", "sesle-yazma", "turkish-dictation", "offline-asr", "turkish-voice-typing", "sesli-yazma", "türkçe-dikte", "konuşma-tanıma", "ibs-sesli", "mikrofon-tanıma", "türkçe-yazilim", "voice-offline"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: X11 Applications",
