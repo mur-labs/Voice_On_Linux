@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "voice-on-linux"
 version = "0.1.0"
-description = "Offline, real-time streaming Turkish IBus voice typing engine powered by sherpa-onnx"
+description = "Offline, real-time streaming Turkish IBus voice typing (sesle-yazma) engine powered by sherpa-onnx; Linux için Türkçe sesle yazma ve offline diktatör motoru"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [
     {name = "mur-labs", email = "321137695+mur-labs@users.noreply.github.com"},
 ]
-keywords = ["ibus", "asr", "speech-to-text", "turkish", "sherpa-onnx", "linux", "voice-typing"]
+keywords = ["ibus", "asr", "speech-to-text", "turkish", "sherpa-onnx", "linux", "voice-typing", "sesle-yazma", "turkish-dictation", "offline-asr", "turkish-voice-typing"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: X11 Applications",
