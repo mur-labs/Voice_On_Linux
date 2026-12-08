@@ -165,38 +165,42 @@ sys.exit(0 if inside else 1)
 # 1. IBus bileşen XML dosyasını kaldır
 rm -f "$COMPONENT_DIR/voice-tr.xml"
 
-# 2. Kurulu dosyaları ve .venv dizinini kaldır
+# 2. Kurulu dosyaları ve .venv dizinini kaldır (kardeş dosya/dizinlere dokunma)
 if [[ -e "$PREFIX/.git" ]]; then
     # Kaynak depo dizini ise yalnızca kurulum artefaktlarını temizle
     rm -rf "$PREFIX/.venv" "$PREFIX/build" "$PREFIX/voice_on_linux.egg-info"
-    if [[ "$KEEP_MODEL" -eq 0 && "$MODEL_DIR" != "$PREFIX" && -e "$MODEL_DIR" ]]; then
-        rm -rf "$MODEL_DIR"
-    fi
 elif [[ -e "$PREFIX" ]]; then
-    if [[ "$KEEP_MODEL" -eq 1 ]] && is_under_dir "$MODEL_DIR" "$PREFIX"; then
-        rm -rf \
-            "$PREFIX/.venv" \
-            "$PREFIX/voice_on_linux" \
-            "$PREFIX/ibus" \
-            "$PREFIX/run-engine.sh" \
-            "$PREFIX/start-ibus.sh" \
-            "$PREFIX/uninstall.sh" \
-            "$PREFIX/pyproject.toml" \
-            "$PREFIX/requirements.txt" \
-            "$PREFIX/LICENSE" \
-            "$PREFIX/README.md" \
-            "$PREFIX/voice_on_linux.egg-info" \
-            "$PREFIX/build"
-    else
-        rm -rf "$PREFIX"
+    rm -rf \
+        "$PREFIX/.venv" \
+        "$PREFIX/voice_on_linux" \
+        "$PREFIX/ibus" \
+        "$PREFIX/run-engine.sh" \
+        "$PREFIX/start-ibus.sh" \
+        "$PREFIX/uninstall.sh" \
+        "$PREFIX/pyproject.toml" \
+        "$PREFIX/requirements.txt" \
+        "$PREFIX/LICENSE" \
+        "$PREFIX/README.md" \
+        "$PREFIX/voice_on_linux.egg-info" \
+        "$PREFIX/build"
+fi
+
+# 3. --keep-model verilmediyse yalnızca Voice On Linux model dosyalarını ve boşsa dizini kaldır
+if [[ "$KEEP_MODEL" -eq 0 && -d "$MODEL_DIR" && ! -L "$MODEL_DIR" && ! -e "$MODEL_DIR/.git" ]]; then
+    for mfile in config.json tokens.txt encoder.int8.onnx decoder.int8.onnx joiner.int8.onnx LICENSE NOTICE; do
+        rm -f "$MODEL_DIR/$mfile" "$MODEL_DIR/$mfile.part"
+    done
+    if ! is_under_dir "$PREFIX" "$MODEL_DIR"; then
+        rmdir "$MODEL_DIR" 2>/dev/null || true
     fi
 fi
 
-# 3. --keep-model verilmediyse model dizinini kaldır
-if [[ "$KEEP_MODEL" -eq 0 && -e "$MODEL_DIR" ]]; then
-    if [[ ! -e "$MODEL_DIR/.git" ]]; then
-        rm -rf "$MODEL_DIR"
-    fi
+# Boşsa models ve prefix dizinlerini kaldır
+if [[ -d "$PREFIX/models" ]]; then
+    rmdir "$PREFIX/models" 2>/dev/null || true
+fi
+if [[ -d "$PREFIX" && ! -e "$PREFIX/.git" ]]; then
+    rmdir "$PREFIX" 2>/dev/null || true
 fi
 
 # 4. İsteğe bağlı IBus yeniden başlatma (varsayılan: KAPALI)

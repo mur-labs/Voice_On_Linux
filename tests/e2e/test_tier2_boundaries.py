@@ -109,7 +109,7 @@ class TestTier2DownloaderBoundaries(unittest.TestCase):
 
         specs, routes = build_small_manifest_payloads()
         enc_spec = next(s for s in specs if s.local_name == "encoder.int8.onnx")
-        enc_route = f"/ozankaraali/qitv-asr-tr-conformer/resolve/main/{enc_spec.remote_path}"
+        enc_route = f"/ozankaraali/qitv-asr-tr-conformer/resolve/{downloader.DEFAULT_REVISION}/{enc_spec.remote_path}"
         enc_bytes = routes[enc_route]
 
         with tempfile.TemporaryDirectory() as td:
@@ -165,7 +165,7 @@ class TestTier2DownloaderBoundaries(unittest.TestCase):
         from voice_on_linux import downloader
 
         specs, routes = build_small_manifest_payloads()
-        enc_route = "/ozankaraali/qitv-asr-tr-conformer/resolve/main/onnx/encoder.int8.onnx"
+        enc_route = f"/ozankaraali/qitv-asr-tr-conformer/resolve/{downloader.DEFAULT_REVISION}/onnx/encoder.int8.onnx"
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

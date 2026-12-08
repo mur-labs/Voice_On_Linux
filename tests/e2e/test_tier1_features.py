@@ -509,13 +509,14 @@ class TestTier1EngineLifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             argv_log = tmp / "parec_argv.jsonl"
-            fake_bin = create_fake_parec_bin(tmp, argv_log, mode="stream", chunk_bytes=10240, num_chunks=2)
+            fake_bin = create_fake_parec_bin(tmp, argv_log, mode="stream", chunk_bytes=10240, num_chunks=3)
             cfg = load_engine_config(model_dir=tmp, env=isolated_env(tmp), ibus_module=IBus)
 
             rec = FakeOnlineRecognizer(
                 step_outputs=[
                     ("merhaba ğüşıöç", False),
                     ("merhaba ğüşıöç", True),
+                    ("son", False),
                 ],
                 flush_text="son kelime",
             )
@@ -527,8 +528,15 @@ class TestTier1EngineLifecycle(unittest.TestCase):
                 eng.do_focus_in()
                 eng.start_listening()
 
-                # Wait until endpoint commit ("merhaba ğüşıöç ") arrives
-                ok = pump_glib(GLib, lambda: any("merhaba ğüşıöç " == c for c in handle.commits), timeout=3.0)
+                # Wait until endpoint commit ("merhaba ğüşıöç ") and post-endpoint audio ("son") arrive
+                ok = pump_glib(
+                    GLib,
+                    lambda: (
+                        any("merhaba ğüşıöç " == c for c in handle.commits)
+                        and any(p[0] == "son" for p in handle.preedits)
+                    ),
+                    timeout=3.0,
+                )
                 self.assertTrue(ok, f"Expected endpoint commit, got commits={handle.commits}, preedits={handle.preedits}")
 
                 # Verify underlined UTF-8 character length on partial preedit

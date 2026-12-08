@@ -435,10 +435,13 @@ def route_huggingface_to_local(server: LocalMockHFServer):
         yield
 
 
-def build_small_manifest_payloads(repo_id: str = "ozankaraali/qitv-asr-tr-conformer", revision: str = "main"):
+def build_small_manifest_payloads(repo_id: str = "ozankaraali/qitv-asr-tr-conformer", revision: str | None = None):
     """Build compact ModelFileSpec list and matching HTTP route bytes for mock tests."""
     ensure_repo_on_syspath()
-    from voice_on_linux.downloader import ModelFileSpec
+    from voice_on_linux.downloader import DEFAULT_REVISION, ModelFileSpec
+
+    if revision is None:
+        revision = DEFAULT_REVISION
 
     cfg_bytes = json.dumps(SAMPLE_CONFIG_JSON, indent=2).encode("utf-8")
     raw_items = [

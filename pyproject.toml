@@ -41,3 +41,6 @@ voice-on-linux-ibus-xml = "voice_on_linux.ibus_xml:main"
 where = ["."]
 include = ["voice_on_linux*"]
 exclude = ["tests*", "models*"]
+
+[tool.setuptools.package-data]
+voice_on_linux = ["voice-tr.xml.in"]

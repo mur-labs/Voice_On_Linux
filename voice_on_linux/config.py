@@ -284,10 +284,12 @@ def resolve_toggle_keyval(
     return (candidate, keyval)
 
 
-def _resolve_model_dir(
-    model_dir: str | Path | None,
-    env: Mapping[str, str],
+def resolve_model_dir(
+    model_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> Path:
+    """Resolve model directory from explicit path, env var, or portable default."""
+    active_env = os.environ if env is None else env
     if model_dir is not None:
         if isinstance(model_dir, Path):
             raw = str(model_dir).strip()
@@ -300,11 +302,14 @@ def _resolve_model_dir(
         ):
             return Path(model_dir.strip()).expanduser()
 
-    env_dir = (env.get(ENV_MODEL_DIR) or "").strip()
+    env_dir = (active_env.get(ENV_MODEL_DIR) or "").strip()
     if env_dir and "\x00" not in env_dir:
         return Path(env_dir).expanduser()
 
-    return default_model_dir(env=env)
+    return default_model_dir(env=active_env)
+
+
+_resolve_model_dir = resolve_model_dir
 
 
 def _resolve_num_threads(

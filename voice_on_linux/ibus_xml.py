@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from importlib import resources
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -12,36 +14,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 PLACEHOLDER = "@EXEC_COMMAND@"
 ALT_PLACEHOLDER = "{{EXEC_COMMAND}}"
-DEFAULT_TEMPLATE_PATH = (
-    Path(__file__).resolve().parent.parent / "ibus" / "voice-tr.xml.in"
-)
-
-_FALLBACK_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
-<component>
-    <name>org.freedesktop.IBus.VoiceTr</name>
-    <description>Türkçe Sesle Yazma (FastConformer RNN-T)</description>
-    <exec>@EXEC_COMMAND@</exec>
-    <version>0.1.0</version>
-    <author>mur-labs</author>
-    <license>MIT</license>
-    <homepage>https://github.com/mur-labs/Voice_On_Linux</homepage>
-    <textdomain>ibus-voice-tr</textdomain>
-    <engines>
-        <engine>
-            <name>voice-tr</name>
-            <language>tr</language>
-            <license>MIT</license>
-            <author>mur-labs</author>
-            <layout>tr</layout>
-            <longname>Türkçe (Sesle Yazma)</longname>
-            <description>Gboard tarzı gerçek zamanlı FastConformer sesle yazma (F9)</description>
-            <rank>90</rank>
-            <symbol>🎤</symbol>
-            <icon>audio-input-microphone</icon>
-        </engine>
-    </engines>
-</component>
-"""
+DEFAULT_TEMPLATE_PATH = Path(__file__).resolve().parent / "voice-tr.xml.in"
 
 _XML_ESCAPE_ENTITIES = {
     '"': "&quot;",
@@ -64,12 +37,33 @@ def _normalize_exec_path(exec_path: str | os.PathLike[str]) -> str:
     return raw
 
 
+def build_exec_command(
+    executable: str | os.PathLike[str],
+    *,
+    ibus: bool = True,
+    model_dir: str | os.PathLike[str] | None = None,
+) -> str:
+    """Build a GLib.shell_parse_argv-safe `<exec>` command string."""
+    parts = [shlex.quote(_normalize_exec_path(executable))]
+    if ibus:
+        parts.append("--ibus")
+    if model_dir is not None:
+        model_str = _normalize_exec_path(model_dir).strip()
+        if model_str:
+            parts.extend(["--model-dir", shlex.quote(model_str)])
+    return " ".join(parts)
+
+
 def _load_template(template_path: Path | str | None = None) -> str:
     if template_path is not None:
         return Path(template_path).read_text(encoding="utf-8")
     if DEFAULT_TEMPLATE_PATH.is_file():
         return DEFAULT_TEMPLATE_PATH.read_text(encoding="utf-8")
-    return _FALLBACK_TEMPLATE
+    return (
+        resources.files("voice_on_linux")
+        .joinpath("voice-tr.xml.in")
+        .read_text(encoding="utf-8")
+    )
 
 
 def render_component_xml(
@@ -183,7 +177,14 @@ def validate_component_xml(
         return False
     if not (comp.get_name() or "").strip():
         return False
-    if not (comp.get_exec() or "").strip():
+    exec_cmd = (comp.get_exec() or "").strip()
+    if not exec_cmd:
+        return False
+    try:
+        ok, argv = GLib.shell_parse_argv(exec_cmd)
+    except (TypeError, ValueError, GLib.Error):
+        return False
+    if not ok or not argv:
         return False
     if len(comp.get_engines()) < 1:
         return False

@@ -69,7 +69,7 @@ class TestTier3Combinations(unittest.TestCase):
             )
             for s in base_specs
         )
-        routes["/ozankaraali/qitv-asr-tr-conformer/resolve/main/onnx/config.json"] = cfg_bytes
+        routes[f"/ozankaraali/qitv-asr-tr-conformer/resolve/{downloader.DEFAULT_REVISION}/onnx/config.json"] = cfg_bytes
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

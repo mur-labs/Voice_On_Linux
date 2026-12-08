@@ -1023,6 +1023,166 @@ class TestCheckRemoteUrlsAndCli(unittest.TestCase):
                 )
 
 
+class TestQualityAuditDownloaderFixes(unittest.TestCase):
+    """Regression tests for R3 downloader fixes."""
+
+    def test_default_revision_is_pinned_40_char_commit_sha(self) -> None:
+        self.assertRegex(dl.DEFAULT_REVISION, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(dl.DEFAULT_REVISION, "main")
+
+    def test_custom_repo_and_revision_accept_different_file_sizes_and_check_content_length(self) -> None:
+        custom_payloads = {
+            "onnx/config.json": b'{"sample_rate": 16000, "custom": true}',
+            "onnx/tokens.txt": b"<blk> 0\nx 1\n",
+            "onnx/encoder.int8.onnx": b"CUSTOM_ENC" * 50,
+            "onnx/decoder.int8.onnx": b"CUSTOM_DEC" * 20,
+            "onnx/joiner.int8.onnx": b"CUSTOM_JOI" * 10,
+            "LICENSE": b"Custom License\n",
+            "NOTICE": b"Custom Notice\n",
+        }
+
+        def handler(req: urllib.request.Request, timeout: float):
+            for remote_path, body in custom_payloads.items():
+                if req.full_url == dl.build_resolve_url("other/model", "v2", remote_path):
+                    return _FakeResponse(
+                        body,
+                        status=200,
+                        headers={"Content-Length": str(len(body))},
+                    )
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "custom"
+            fetcher = _FakeFetcher(handler)
+            res = dl.download_model(
+                out_dir,
+                repo_id="other/model",
+                revision="v2",
+                fetcher=fetcher,
+            )
+            self.assertEqual(len(res), 7)
+            self.assertEqual(
+                (out_dir / "encoder.int8.onnx").read_bytes(),
+                custom_payloads["onnx/encoder.int8.onnx"],
+            )
+
+        # Premature EOF against HTTP Content-Length still fails on custom repo/revision
+        def truncated_handler(req: urllib.request.Request, timeout: float):
+            return _FakeResponse(
+                b"PARTIAL",
+                status=200,
+                headers={"Content-Length": "500"},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(dl.DownloadError):
+                dl.download_model(
+                    Path(tmp),
+                    repo_id="other/model",
+                    revision="v2",
+                    fetcher=_FakeFetcher(truncated_handler),
+                )
+
+    def test_optional_file_http_failures_and_modified_optional_do_not_abort(self) -> None:
+        payloads, specs = _make_sample_specs()
+        spec_by_remote = {s.remote_path: payloads[s.local_name] for s in specs}
+
+        def handler_missing_optional(req: urllib.request.Request, timeout: float):
+            if req.full_url.endswith("/LICENSE"):
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b"")  # type: ignore[arg-type]
+                )
+            if req.full_url.endswith("/NOTICE"):
+                modified = b"Modified notice text with different hash and size"
+                return _FakeResponse(
+                    modified,
+                    status=200,
+                    headers={"Content-Length": str(len(modified))},
+                )
+            for remote, body in spec_by_remote.items():
+                if req.full_url.endswith("/" + remote):
+                    return _FakeResponse(
+                        body,
+                        status=200,
+                        headers={"Content-Length": str(len(body))},
+                    )
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "opt_warn"
+            with self.assertLogs(dl.logger, level="WARNING") as logs:
+                res = dl.download_model(
+                    out_dir,
+                    fetcher=_FakeFetcher(handler_missing_optional),
+                    files=specs,
+                )
+            self.assertIn("encoder.int8.onnx", res)
+            self.assertNotIn("LICENSE", res)
+            self.assertNotIn("NOTICE", res)
+            self.assertTrue(any("LICENSE" in msg for msg in logs.output))
+            self.assertTrue(any("NOTICE" in msg for msg in logs.output))
+
+    def test_cli_download_hashes_each_file_at_most_once(self) -> None:
+        payloads, specs = _make_sample_specs()
+        spec_by_remote = {s.remote_path: payloads[s.local_name] for s in specs}
+
+        def handler(req: urllib.request.Request, timeout: float):
+            for remote, body in spec_by_remote.items():
+                if req.full_url.endswith("/" + remote):
+                    return _FakeResponse(
+                        body,
+                        status=200,
+                        headers={"Content-Length": str(len(body))},
+                    )
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        hashed_names: list[str] = []
+        orig_sha256 = dl.sha256_file
+
+        def counting_sha256(path: Path, chunk_size: int = dl.DEFAULT_CHUNK_SIZE) -> str:
+            hashed_names.append(Path(path).name.removesuffix(".part"))
+            return orig_sha256(path, chunk_size=chunk_size)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "single_hash"
+            with (
+                mock.patch.object(dl, "files_for_source", return_value=specs),
+                mock.patch.object(dl, "default_fetcher", side_effect=_FakeFetcher(handler)),
+                mock.patch.object(dl, "sha256_file", side_effect=counting_sha256),
+            ):
+                rc = dl.main(["--output-dir", str(out_dir), "--quiet"])
+            self.assertEqual(rc, 0)
+
+        self.assertEqual(len(hashed_names), 7)
+        self.assertEqual(len(set(hashed_names)), 7)
+
+    def test_resolve_output_dir_ignores_blank_and_empty_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = {
+                "HOME": str(tmp_path / "home"),
+                "XDG_DATA_HOME": str(tmp_path / "xdg_data"),
+                "IBUS_VOICE_MODEL_DIR": "",
+            }
+            expected_default = dl.default_model_dir(env=env)
+            for blank in ("", "   ", "\t\n"):
+                resolved = dl.resolve_output_dir(blank, env=env)
+                self.assertEqual(resolved, expected_default)
+                self.assertNotEqual(resolved, Path("."))
+
+            # CLI --output-dir "" must not resolve to "."
+            env_cli = os.environ.copy()
+            env_cli["HOME"] = str(tmp_path / "home")
+            env_cli["XDG_DATA_HOME"] = str(tmp_path / "xdg_data")
+            env_cli.pop("IBUS_VOICE_MODEL_DIR", None)
+            with mock.patch.dict(os.environ, env_cli, clear=True):
+                with mock.patch.object(dl, "verify_model_dir", return_value=[]) as verify_spy:
+                    rc = dl.main(["--verify-only", "--output-dir", "", "--quiet"])
+            self.assertEqual(rc, 0)
+            verify_spy.assert_called_once()
+            self.assertEqual(verify_spy.call_args.args[0], expected_default)
+
+
 @unittest.skipUnless(
     os.environ.get("VOICE_RUN_NETWORK_TESTS") == "1",
     "Set VOICE_RUN_NETWORK_TESTS=1 to verify live Hugging Face URLs",

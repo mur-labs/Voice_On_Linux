@@ -18,11 +18,16 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from voice_on_linux.config import DEFAULT_MODEL_REPO, ENV_MODEL_DIR, default_model_dir
+from voice_on_linux.config import (
+    DEFAULT_MODEL_REPO,
+    ENV_MODEL_DIR,
+    default_model_dir,
+    resolve_model_dir,
+)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REVISION = "main"
+DEFAULT_REVISION = "00f99bf6fb020575ec42a0842f18019e0c6c171b"
 DEFAULT_CHUNK_SIZE = 65536
 DEFAULT_TIMEOUT_S = 30.0
 HF_RESOLVE_URL_TEMPLATE = (
@@ -233,13 +238,34 @@ def resolve_output_dir(
     env: Mapping[str, str] | None = None,
 ) -> Path:
     """Resolve destination directory from explicit path, env, or portable default."""
-    if output_dir is not None:
-        return Path(output_dir).expanduser()
-    active_env = os.environ if env is None else env
-    env_dir = (active_env.get(ENV_MODEL_DIR) or "").strip()
-    if env_dir:
-        return Path(env_dir).expanduser()
-    return default_model_dir(env=active_env)
+    return resolve_model_dir(output_dir, env=env)
+
+
+def files_for_source(
+    repo_id: str,
+    revision: str,
+    files: Sequence[ModelFileSpec] | None = None,
+) -> tuple[ModelFileSpec, ...]:
+    """Return file manifest for the given repo/revision.
+
+    Pinned size/SHA256 digests apply only to the default repo and pinned
+    revision; custom `--repo-id` or `--revision` downloads verify completeness
+    from HTTP `Content-Length` / `Content-Range` headers instead.
+    """
+    if files is not None:
+        return tuple(files)
+    if repo_id == DEFAULT_MODEL_REPO and revision == DEFAULT_REVISION:
+        return DEFAULT_MODEL_FILES
+    return tuple(
+        ModelFileSpec(
+            remote_path=spec.remote_path,
+            local_name=spec.local_name,
+            expected_size=None,
+            sha256=None,
+            required=spec.required,
+        )
+        for spec in DEFAULT_MODEL_FILES
+    )
 
 
 def _validate_single_file(
@@ -700,7 +726,7 @@ def _download_file(
             progress_cb(
                 spec.local_name,
                 target_path.stat().st_size,
-                spec.expected_size,
+                expected_total if expected_total is not None else spec.expected_size,
                 "verified",
             )
         return target_path
@@ -727,21 +753,36 @@ def download_model(
     target_dir = resolve_output_dir(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     active_fetcher = default_fetcher if fetcher is None else fetcher
-    active_files = DEFAULT_MODEL_FILES if files is None else files
+    active_files = files_for_source(repo_id, revision, files=files)
 
     downloaded: dict[str, Path] = {}
     for spec in active_files:
-        downloaded[spec.local_name] = _download_file(
-            spec,
-            target_dir,
-            repo_id=repo_id,
-            revision=revision,
-            force=force,
-            verify_sha256=verify_sha256,
-            fetcher=active_fetcher,
-            progress_cb=progress_cb,
-            timeout=timeout,
-        )
+        try:
+            downloaded[spec.local_name] = _download_file(
+                spec,
+                target_dir,
+                repo_id=repo_id,
+                revision=revision,
+                force=force,
+                verify_sha256=verify_sha256,
+                fetcher=active_fetcher,
+                progress_cb=progress_cb,
+                timeout=timeout,
+            )
+        except DownloadError as exc:
+            is_http_failure = exc.status_code is not None and exc.status_code >= 400
+            is_pinned_modified = (
+                spec.expected_size is not None or spec.sha256 is not None
+            ) and (
+                "Size mismatch" in str(exc) or "SHA256 mismatch" in str(exc)
+            )
+            if spec.required or not (is_http_failure or is_pinned_modified):
+                raise
+            logger.warning(
+                "Optional model file %s unavailable or modified (%s); continuing.",
+                spec.local_name,
+                exc,
+            )
     return downloaded
 
 
@@ -754,7 +795,7 @@ def check_remote_urls(
 ) -> list[tuple[str, int, int | None]]:
     """Send HEAD requests to verify upstream model URLs and reported sizes."""
     active_fetcher = default_fetcher if fetcher is None else fetcher
-    active_files = DEFAULT_MODEL_FILES if files is None else files
+    active_files = files_for_source(repo_id, revision, files=files)
     results: list[tuple[str, int, int | None]] = []
 
     for spec in active_files:
@@ -769,6 +810,15 @@ def check_remote_urls(
                 exc.close()
             except Exception:
                 pass
+            if not spec.required:
+                logger.warning(
+                    "Optional model file %s HEAD failed (HTTP %s: %s); continuing.",
+                    spec.local_name,
+                    code,
+                    reason,
+                )
+                results.append((url, int(code), None))
+                continue
             raise DownloadError(
                 f"HTTP {code} for HEAD {url}: {reason}",
                 url=url,
@@ -792,6 +842,14 @@ def check_remote_urls(
             if status is None and hasattr(resp, "getcode"):
                 status = resp.getcode()
             if status is None or status >= 400:
+                if not spec.required and status is not None:
+                    logger.warning(
+                        "Optional model file %s HEAD returned HTTP %s; continuing.",
+                        spec.local_name,
+                        status,
+                    )
+                    results.append((url, int(status), None))
+                    continue
                 raise DownloadError(
                     f"Unexpected HTTP status {status} for HEAD {url}",
                     url=url,
@@ -824,7 +882,6 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-o",
         "--output-dir",
-        type=Path,
         default=None,
         help="Target model directory (default: IBUS_VOICE_MODEL_DIR or portable XDG path).",
     )
@@ -872,9 +929,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
     verify_sha256 = not args.no_verify_sha256
+    active_files = files_for_source(args.repo_id, args.revision)
 
     if args.check_urls:
-        active_files = DEFAULT_MODEL_FILES
         try:
             results = check_remote_urls(
                 repo_id=args.repo_id,
@@ -893,7 +950,15 @@ def main(argv: list[str] | None = None) -> int:
                 or content_length == spec.expected_size
             )
             if status != 200 or not size_ok:
-                mismatch = True
+                if spec.required:
+                    mismatch = True
+                else:
+                    logger.warning(
+                        "Optional model file %s check mismatch (status=%s, size=%s).",
+                        spec.local_name,
+                        status,
+                        content_length,
+                    )
             if not args.quiet:
                 size_str = (
                     f"{content_length} B"
@@ -906,7 +971,11 @@ def main(argv: list[str] | None = None) -> int:
     target_dir = resolve_output_dir(args.output_dir)
 
     if args.verify_only:
-        errors = verify_model_dir(target_dir, verify_sha256=verify_sha256)
+        errors = verify_model_dir(
+            target_dir,
+            verify_sha256=verify_sha256,
+            files=active_files,
+        )
         if errors:
             for err in errors:
                 print(f"Error: {err}", file=sys.stderr)
@@ -950,8 +1019,14 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             verify_sha256=verify_sha256,
             progress_cb=_cli_progress,
+            files=active_files,
         )
-        errors = verify_model_dir(target_dir, verify_sha256=verify_sha256)
+        required_files = tuple(spec for spec in active_files if spec.required)
+        errors = verify_model_dir(
+            target_dir,
+            verify_sha256=False,
+            files=required_files,
+        )
     except (DownloadError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

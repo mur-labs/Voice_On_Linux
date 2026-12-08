@@ -362,22 +362,7 @@ class TestVoiceEngineLifecycleAndKeys(unittest.TestCase):
         self.addCleanup(eng.do_destroy)
         return eng, commits, preedits, props, updated
 
-    def test_factory_and_gobject_new_construction(self) -> None:
-        factory = engine_mod.VoiceEngineFactory(
-            _DummyBus(),
-            self.cfg,
-            recognizer_provider=lambda: _FakeRecognizer(),
-        )
-        self.assertIsNone(factory.create_engine("other-engine"))
-        eng = factory.create_engine("voice-tr")
-        self.assertIsInstance(eng, engine_mod.VoiceEngine)
-        assert eng is not None
-        self.assertIn(eng, engine_mod._ACTIVE_ENGINES)
-        eng.do_destroy()
-        self.assertNotIn(eng, engine_mod._ACTIVE_ENGINES)
-        # Idempotent do_destroy
-        eng.do_destroy()
-
+    def test_gobject_new_construction_and_destroy_lifecycle(self) -> None:
         # Zero-arg GObject.new uses class defaults
         engine_mod.VoiceEngine.set_defaults(config=self.cfg)
         g_eng = GObject.new(
@@ -387,6 +372,10 @@ class TestVoiceEngineLifecycleAndKeys(unittest.TestCase):
             connection=None,
         )
         self.assertIsInstance(g_eng, engine_mod.VoiceEngine)
+        self.assertIn(g_eng, engine_mod._ACTIVE_ENGINES)
+        g_eng.do_destroy()
+        self.assertNotIn(g_eng, engine_mod._ACTIVE_ENGINES)
+        # Idempotent do_destroy
         g_eng.do_destroy()
 
     def test_make_preedit_uses_unicode_codepoint_length(self) -> None:
@@ -505,18 +494,21 @@ class TestVoiceEngineLifecycleAndKeys(unittest.TestCase):
 
     def test_streaming_endpoint_flush_cancel_and_reset_none(self) -> None:
         rec = _FakeRecognizer(
-            outputs=[("merhaba dünya", False), ("merhaba dünya", True)],
+            outputs=[("merhaba dünya", False), ("merhaba dünya", True), ("son", False)],
             flush_text="son söz",
         )
         chunk = b"\x00" * self.cfg.chunk_bytes
-        cap = _FakeCapture([chunk, chunk, chunk], delay_s=0.02)
+        cap = _FakeCapture([chunk, chunk, chunk, chunk], delay_s=0.02)
         eng, commits, preedits, _, updated = self._make_engine(rec=rec, cap_factory=lambda _c: cap)
 
         eng.do_focus_in()
         eng.start_listening()
         self.assertTrue(any(p[0] == "🎤 ..." and p[2] for p in preedits))
 
-        ok_ep = _pump_glib(lambda: "merhaba dünya " in commits, timeout=2.0)
+        ok_ep = _pump_glib(
+            lambda: "merhaba dünya " in commits and any(p[0] == "son" for p in preedits),
+            timeout=2.0,
+        )
         self.assertTrue(ok_ep, f"Expected endpoint commit, got commits={commits}, preedits={preedits}")
         self.assertEqual(rec.streams[0].reset_count, 1)
 
@@ -1025,6 +1017,423 @@ class TestMainAndVoiceApp(unittest.TestCase):
                     )
                 else:
                     bus_mock.register_component.assert_called_once()
+
+
+class TestQualityAuditEngineFixes(TestVoiceEngineLifecycleAndKeys):
+    """Regression tests for R2, R3 logging, and R4 engine fixes."""
+
+    def test_focus_out_after_queued_endpoint_idle_commits_once(self) -> None:
+        entered_reset = threading.Event()
+        release_reset = threading.Event()
+
+        class _ResetBlockingRecognizer(_FakeRecognizer):
+            def reset(self, stream):
+                if not entered_reset.is_set():
+                    entered_reset.set()
+                    release_reset.wait(2.0)
+                return super().reset(stream)
+
+        rec = _ResetBlockingRecognizer(outputs=[("cümle bir", True)], flush_text="")
+        chunk = b"\x00" * self.cfg.chunk_bytes
+        eng, commits, preedits, _, _ = self._make_engine(
+            rec=rec,
+            cap_factory=lambda _c: _FakeCapture([chunk, chunk], delay_s=0.01),
+        )
+        eng.start_listening()
+        # Wait until worker queued _commit_and_clear via GLib.idle_add and cleared _current_text,
+        # BEFORE pumping GLib main loop.
+        self.assertTrue(entered_reset.wait(2.0))
+        self.assertEqual(eng._current_text, "")
+
+        eng.do_focus_out()
+        release_reset.set()
+        assert eng._worker is not None
+        eng._worker.join(2.0)
+        _pump_glib(lambda: False, timeout=0.1)
+        self.assertEqual(commits, ["cümle bir "])
+        self.assertFalse(eng._listening)
+        self.assertEqual(preedits[-1][:3], ("", 0, False))
+
+    def test_stop_listening_stubborn_capture_does_not_hang_or_deadlock(self) -> None:
+        read_entered = threading.Event()
+        read_release = threading.Event()
+        close_called = threading.Event()
+
+        class _DeadlockingStdout:
+            closed = False
+
+            def read(self, _n: int) -> bytes:
+                read_entered.set()
+                read_release.wait(5.0)
+                return b""
+
+            def close(self) -> None:
+                close_called.set()
+                raise AssertionError("stdout.close() must not be called while reader/proc is hung")
+
+        class _StubbornPopen:
+            def __init__(self, *_a, **_kw) -> None:
+                self.stdout = _DeadlockingStdout()
+                self.returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self) -> None:
+                return None
+
+            def kill(self) -> None:
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("parec", timeout or 0.25)
+
+        with mock.patch.object(subprocess, "Popen", _StubbornPopen):
+            eng, _, _, _, _ = self._make_engine(
+                rec=_FakeRecognizer(),
+                cap_factory=engine_mod.ParecCapture,
+            )
+            eng.start_listening()
+            self.assertTrue(read_entered.wait(2.0))
+
+            t0 = time.monotonic()
+            eng.stop_listening(commit=False)
+            elapsed = time.monotonic() - t0
+
+        read_release.set()
+        if eng._worker is not None:
+            eng._worker.join(2.0)
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(close_called.is_set())
+        self.assertFalse(eng._listening)
+
+        # Real OS pipe backed stubborn Popen (exercises select.poll path in ParecCapture.read)
+        r_fd, w_fd = os.pipe()
+        pipe_reader = os.fdopen(r_fd, "rb", buffering=0)
+        self.addCleanup(lambda: (pipe_reader.close() if not pipe_reader.closed else None))
+
+        class _PipeStubbornPopen:
+            def __init__(self, *_a, **_kw) -> None:
+                self.stdout = pipe_reader
+                self.returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self) -> None:
+                return None
+
+            def kill(self) -> None:
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("parec", timeout or 0.25)
+
+        try:
+            with mock.patch.object(subprocess, "Popen", _PipeStubbornPopen):
+                eng2, _, _, _, _ = self._make_engine(
+                    rec=_FakeRecognizer(),
+                    cap_factory=engine_mod.ParecCapture,
+                )
+                eng2.start_listening()
+                time.sleep(0.05)
+                t1 = time.monotonic()
+                eng2.stop_listening(commit=False)
+                pipe_elapsed = time.monotonic() - t1
+                assert eng2._worker is not None
+                eng2._worker.join(2.0)
+            self.assertLess(pipe_elapsed, 3.0)
+            self.assertFalse(eng2._worker.is_alive())
+            self.assertFalse(eng2._listening)
+        finally:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+
+    def test_stop_during_capture_factory_stops_capture_without_leaking(self) -> None:
+        factory_entered = threading.Event()
+        factory_release = threading.Event()
+        created_captures: list[_FakeCapture] = []
+
+        def slow_capture_factory(_cfg):
+            factory_entered.set()
+            factory_release.wait(2.0)
+            cap = _FakeCapture([], delay_s=0.01)
+            created_captures.append(cap)
+            return cap
+
+        eng, _, _, _, _ = self._make_engine(
+            rec=_FakeRecognizer(),
+            cap_factory=slow_capture_factory,
+        )
+        eng.start_listening()
+        self.assertTrue(factory_entered.wait(2.0))
+        eng.stop_listening(commit=False)
+        factory_release.set()
+        assert eng._worker is not None
+        eng._worker.join(2.0)
+        _pump_glib(lambda: False, timeout=0.05)
+        self.assertEqual(len(created_captures), 1)
+        self.assertTrue(created_captures[0]._stopped)
+        self.assertIsNone(eng._capture)
+
+    def test_midstream_read_oserror_and_decoder_runtime_error_recover_cleanly(self) -> None:
+        for mode in ("read_oserror", "decode_runtime_error"):
+            with self.subTest(mode=mode):
+                chunk = b"\x00" * self.cfg.chunk_bytes
+                if mode == "read_oserror":
+                    class _ErrorCapture(_FakeCapture):
+                        def read(self, n: int) -> bytes:
+                            raise OSError("broken pipe")
+
+                    cap_factory = lambda _c: _ErrorCapture([])
+                    rec = _FakeRecognizer()
+                else:
+                    class _ErrorRecognizer(_FakeRecognizer):
+                        def decode_stream(self, stream):
+                            raise RuntimeError("onnx runtime boom")
+
+                    cap_factory = lambda _c: _FakeCapture([chunk, chunk], delay_s=0.01)
+                    rec = _ErrorRecognizer()
+
+                eng, _, preedits, _, updated = self._make_engine(
+                    rec=rec,
+                    cap_factory=cap_factory,
+                )
+                eng.start_listening()
+                ok = _pump_glib(
+                    lambda: (not eng._listening) and any("[Hata:" in p[0] for p in preedits),
+                    timeout=2.0,
+                )
+                self.assertTrue(ok, f"mode={mode}, preedits={preedits}")
+                self.assertFalse(eng._listening)
+                self.assertEqual(updated[-1], ("voice.toggle", int(IBus.PropState.UNCHECKED)))
+                # Enter and Esc must no longer be swallowed
+                self.assertFalse(eng.do_process_key_event(IBus.KEY_Return, 0, 0))
+                self.assertFalse(eng.do_process_key_event(IBus.KEY_Escape, 0, 0))
+
+    def test_abnormal_mid_utterance_exit_commits_recognized_text_before_banner(self) -> None:
+        chunk = b"\x00" * self.cfg.chunk_bytes
+        rec = _FakeRecognizer(outputs=[("tanınan kısım", False)])
+        cap = _FakeCapture([chunk], exit_code=2, delay_s=0.01)
+
+        eng = engine_mod.VoiceEngine(
+            _DummyBus(),
+            "/org/freedesktop/IBus/Engine/OrderTest",
+            self.cfg,
+            recognizer_provider=lambda: rec,
+            audio_capture_factory=lambda _c: cap,
+        )
+        self.addCleanup(eng.do_destroy)
+        timeline: list[tuple[str, str]] = []
+        with (
+            mock.patch.object(
+                eng,
+                "commit_text",
+                side_effect=lambda t: timeline.append(("commit", t.get_text())),
+            ),
+            mock.patch.object(
+                eng,
+                "update_preedit_text",
+                side_effect=lambda t, _c, _v: timeline.append(("preedit", t.get_text())),
+            ),
+            mock.patch.object(eng, "update_property"),
+        ):
+            eng.start_listening()
+            ok = _pump_glib(
+                lambda: any(kind == "preedit" and "[Hata: Mikrofon hatası]" in val for kind, val in timeline),
+                timeout=2.0,
+            )
+            self.assertTrue(ok, f"timeline={timeline}")
+
+        commit_idx = next(i for i, (k, v) in enumerate(timeline) if k == "commit" and v == "tanınan kısım")
+        banner_idx = next(i for i, (k, v) in enumerate(timeline) if k == "preedit" and "[Hata: Mikrofon hatası]" in v)
+        self.assertLess(commit_idx, banner_idx)
+        self.assertFalse(eng._listening)
+
+    def test_modified_toggle_chord_release_passes_through(self) -> None:
+        eng, *_ = self._make_engine()
+        # Press Ctrl+F9 -> passed through
+        self.assertFalse(eng.do_process_key_event(IBus.KEY_F9, 0, IBus.ModifierType.CONTROL_MASK))
+        # Release Ctrl -> passed through
+        self.assertFalse(
+            eng.do_process_key_event(
+                IBus.KEY_Control_L,
+                0,
+                IBus.ModifierType.RELEASE_MASK,
+            )
+        )
+        # Release F9 with mods==0 after Ctrl was released -> must pass through, NOT swallow
+        self.assertFalse(
+            eng.do_process_key_event(
+                IBus.KEY_F9,
+                0,
+                IBus.ModifierType.RELEASE_MASK,
+            )
+        )
+        self.assertFalse(eng._listening)
+
+    def test_zero_audio_samples_skips_trailing_silence_flush(self) -> None:
+        # Case 1: zero captured samples since startup
+        rec1 = _FakeRecognizer()
+        cap1 = _FakeCapture([], delay_s=0.0)
+        eng1, commits1, preedits1, _, _ = self._make_engine(rec=rec1, cap_factory=lambda _c: cap1)
+        eng1.start_listening()
+        assert eng1._worker is not None
+        eng1._worker.join(2.0)
+        _pump_glib(lambda: False, timeout=0.05)
+        self.assertEqual(len(rec1.streams), 1)
+        self.assertNotIn((16000, self.cfg.silence_after_samples), rec1.streams[0].accepted)
+        self.assertFalse(rec1.streams[0].finished)
+        self.assertEqual(commits1, [])
+        self.assertEqual(preedits1[-1][:3], ("", 0, False))
+
+        # Case 2: endpoint reset occurred, then stop_listening(commit=True) with zero new samples after reset
+        chunk = b"\x00" * self.cfg.chunk_bytes
+        rec2 = _FakeRecognizer(outputs=[("ilk cümle", False), ("ilk cümle", True)], flush_text="hayalet")
+
+        class _OneChunkThenWaitCapture(_FakeCapture):
+            def __init__(self, c: bytes) -> None:
+                super().__init__([c], delay_s=0.0)
+                self._gate = threading.Event()
+
+            def read(self, n: int) -> bytes:
+                data = super().read(n)
+                if data:
+                    return data
+                self._gate.wait(2.0)
+                return b""
+
+            def stop(self) -> int | None:
+                self._gate.set()
+                return super().stop()
+
+        eng2, commits2, _, _, _ = self._make_engine(
+            rec=rec2,
+            cap_factory=lambda _c: _OneChunkThenWaitCapture(chunk),
+        )
+        eng2.start_listening()
+        ok = _pump_glib(lambda: "ilk cümle " in commits2, timeout=2.0)
+        self.assertTrue(ok)
+        eng2.stop_listening(commit=True)
+        assert eng2._worker is not None
+        eng2._worker.join(2.0)
+        _pump_glib(lambda: False, timeout=0.05)
+        self.assertNotIn((16000, self.cfg.silence_after_samples), rec2.streams[0].accepted)
+        self.assertEqual(commits2, ["ilk cümle "])
+
+    def test_configure_logging_without_xdg_runtime_dir_is_private_and_rotating(self) -> None:
+        import logging.handlers
+
+        root_logger = logging.getLogger()
+        orig_handlers = list(root_logger.handlers)
+        orig_level = root_logger.level
+
+        def _restore_logging() -> None:
+            for h in list(root_logger.handlers):
+                if h not in orig_handlers:
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+            root_logger.handlers[:] = orig_handlers
+            root_logger.setLevel(orig_level)
+
+        self.addCleanup(_restore_logging)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state_home = tmp / "state_home"
+            env_patch = {
+                "HOME": str(tmp / "home"),
+                "XDG_STATE_HOME": str(state_home),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                engine_mod.configure_logging()
+                engine_mod.log.info("private-rotating-check")
+                handlers = list(logging.getLogger().handlers)
+                for h in handlers:
+                    h.flush()
+
+            rotating = [h for h in handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
+            self.assertEqual(len(rotating), 1)
+            log_path = Path(rotating[0].baseFilename)
+            self.assertNotEqual(log_path, Path("/tmp/ibus-voice-tr.log"))
+            self.assertEqual(log_path.parent, state_home / "voice-on-linux")
+            self.assertEqual(stat.S_IMODE(log_path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
+            self.assertGreater(rotating[0].maxBytes, 0)
+            self.assertGreater(rotating[0].backupCount, 0)
+
+            # Symlink at target log path must be refused cleanly
+            victim = tmp / "victim.txt"
+            victim.write_text("KEEP", encoding="utf-8")
+            sym_log = tmp / "sym.log"
+            sym_log.symlink_to(victim)
+            engine_mod.configure_logging(log_file=sym_log)
+            engine_mod.log.info("must-not-write-victim")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
+
+            # Symlinked state log directory must be refused without chmodding target
+            target_dir = tmp / "target_dir"
+            target_dir.mkdir(mode=0o755)
+            sym_state = tmp / "sym_state"
+            (sym_state / "voice-on-linux").parent.mkdir(parents=True)
+            (sym_state / "voice-on-linux").symlink_to(target_dir)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(tmp / "home"), "XDG_STATE_HOME": str(sym_state)},
+                clear=False,
+            ):
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                engine_mod.configure_logging()
+            self.assertEqual(stat.S_IMODE(target_dir.stat().st_mode), 0o755)
+            self.assertFalse((target_dir / engine_mod.DEFAULT_LOG_FILENAME).exists())
+
+    def test_modified_escape_return_chord_and_flush_decode_error_recovery(self) -> None:
+        eng, *_ = self._make_engine()
+        eng._listening = True
+        # Ctrl+Return -> release Ctrl -> release Return must pass through while listening
+        self.assertFalse(eng.do_process_key_event(IBus.KEY_Return, 0, IBus.ModifierType.CONTROL_MASK))
+        self.assertFalse(eng.do_process_key_event(IBus.KEY_Return, 0, IBus.ModifierType.RELEASE_MASK))
+        self.assertTrue(eng._listening)
+        # Ctrl+Escape -> release Ctrl -> release Escape must pass through while listening
+        self.assertFalse(eng.do_process_key_event(IBus.KEY_Escape, 0, IBus.ModifierType.CONTROL_MASK))
+        self.assertFalse(eng.do_process_key_event(IBus.KEY_Escape, 0, IBus.ModifierType.RELEASE_MASK))
+        self.assertTrue(eng._listening)
+
+        # Mid-flush decoder exception after clean capture EOF resets _listening and shows error banner
+        chunk = b"\x00" * self.cfg.chunk_bytes
+
+        class _FlushFailRecognizer(_FakeRecognizer):
+            def decode_stream(self, stream):
+                if stream.finished:
+                    raise RuntimeError("flush decode boom")
+                super().decode_stream(stream)
+
+        rec = _FlushFailRecognizer(outputs=[("kısmi", False)])
+        cap = _FakeCapture([chunk], exit_code=0, delay_s=0.01)
+        eng2, commits2, preedits2, _, updated2 = self._make_engine(
+            rec=rec,
+            cap_factory=lambda _c: cap,
+        )
+        eng2.start_listening()
+        ok = _pump_glib(
+            lambda: (not eng2._listening) and any("[Hata:" in p[0] for p in preedits2),
+            timeout=2.0,
+        )
+        self.assertTrue(ok, f"preedits={preedits2}, commits={commits2}")
+        self.assertIn("kısmi", commits2)
+        self.assertEqual(updated2[-1], ("voice.toggle", int(IBus.PropState.UNCHECKED)))
+        self.assertFalse(eng2.do_process_key_event(IBus.KEY_Return, 0, 0))
+        self.assertFalse(eng2.do_process_key_event(IBus.KEY_Escape, 0, 0))
+
+    def test_dead_factory_removed_and_recognizer_provider_deduplicated(self) -> None:
+        self.assertFalse(hasattr(engine_mod, "VoiceEngineFactory"))
+        self.assertFalse(hasattr(engine_mod.VoiceEngine, "_default_create_recognizer"))
+        self.assertTrue(hasattr(engine_mod, "_CachedRecognizerProvider"))
 
 
 if __name__ == "__main__":

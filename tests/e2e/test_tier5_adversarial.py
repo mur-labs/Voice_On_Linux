@@ -93,7 +93,7 @@ class TestTier5ModelIntegrityAdversarial(unittest.TestCase):
         from voice_on_linux import downloader
 
         specs, routes = build_small_manifest_payloads()
-        enc_route = "/ozankaraali/qitv-asr-tr-conformer/resolve/main/onnx/encoder.int8.onnx"
+        enc_route = f"/ozankaraali/qitv-asr-tr-conformer/resolve/{downloader.DEFAULT_REVISION}/onnx/encoder.int8.onnx"
         enc_bytes = routes[enc_route]
 
         with tempfile.TemporaryDirectory() as td:
@@ -146,7 +146,7 @@ class TestTier5ModelIntegrityAdversarial(unittest.TestCase):
         from voice_on_linux import downloader
 
         specs, routes = build_small_manifest_payloads()
-        route = "/ozankaraali/qitv-asr-tr-conformer/resolve/main/onnx/config.json"
+        route = f"/ozankaraali/qitv-asr-tr-conformer/resolve/{downloader.DEFAULT_REVISION}/onnx/config.json"
 
         def network_dead(_req, timeout=None):
             raise urllib.error.URLError("connection reset")
@@ -395,8 +395,8 @@ class TestTier5EngineAdversarial(unittest.TestCase):
                     "create_recognizer",
                     side_effect=lambda _cfg: calls.append(1) or "REC",
                 ):
-                    self.assertEqual(eng._default_create_recognizer(), "REC")
-                    self.assertEqual(eng._default_create_recognizer(), "REC")
+                    self.assertEqual(eng._get_recognizer(), "REC")
+                    self.assertEqual(eng._get_recognizer(), "REC")
                 self.assertEqual(len(calls), 1)
             finally:
                 eng.do_destroy()
@@ -582,7 +582,7 @@ class TestTier5DownloaderCli(unittest.TestCase):
         from voice_on_linux.downloader import main
 
         specs, routes = build_small_manifest_payloads()
-        enc_route = "/ozankaraali/qitv-asr-tr-conformer/resolve/main/onnx/encoder.int8.onnx"
+        enc_route = f"/ozankaraali/qitv-asr-tr-conformer/resolve/{downloader.DEFAULT_REVISION}/onnx/encoder.int8.onnx"
 
         with (
             tempfile.TemporaryDirectory() as td,

@@ -164,7 +164,7 @@ python3 -m voice_on_linux.downloader --force --no-verify-sha256
 - **Model yüklenemiyor veya indirme yarım kaldı:**
   `python3 -m voice_on_linux.downloader --verify-only` ile dosyaları kontrol edin; eksik/bozuk dosyalar için `python3 -m voice_on_linux.downloader` (veya sıfırdan indirmek için `--force`) komutunu çalıştırın.
 - **Günlük (log) dosyası:**
-  Çalışma zamanı günlükleri `$XDG_RUNTIME_DIR/ibus-voice-tr.log` (tanımlı değilse `/tmp/ibus-voice-tr.log`) konumuna yazılır.
+  Çalışma zamanı günlükleri `$XDG_RUNTIME_DIR/ibus-voice-tr.log` (tanımlı değilse `${XDG_STATE_HOME:-$HOME/.local/state}/voice-on-linux/ibus-voice-tr.log`, `0600` izinli döngüsel günlük) konumuna yazılır.
 - **X11 / Wayland notu:**
   IBus XIM (`ibus-daemon -drx`) X11 oturumlarında doğrudan çalışır. Wayland oturumlarında uygulamaların IBus giriş yöntemini kullanabilmesi için masaüstü ortamınızın IBus Wayland protokolünü desteklemesi ve `GTK_IM_MODULE=ibus` / `QT_IM_MODULE=ibus` değişkenlerinin uygun şekilde yapılandırılması gerekir.
 

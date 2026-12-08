@@ -543,9 +543,18 @@ class TestIsolatedInstallAndUninstall(unittest.TestCase):
             )
             self.assertEqual(inst.returncode, 0, inst.stdout + "\n" + inst.stderr)
 
+            import shlex
+            from gi.repository import GLib
+
             xml_file = comp_dir / "voice-tr.xml"
             comp = IBus.Component.new_from_file(str(xml_file))
-            self.assertEqual(comp.get_exec(), f"{prefix}/run-engine.sh --ibus")
+            self.assertEqual(
+                comp.get_exec(),
+                f"{shlex.quote(str(prefix / 'run-engine.sh'))} --ibus",
+            )
+            ok_argv, argv = GLib.shell_parse_argv(comp.get_exec())
+            self.assertTrue(ok_argv)
+            self.assertEqual(argv, [f"{prefix}/run-engine.sh", "--ibus"])
 
             wrapper_help = subprocess.run(
                 [str(prefix / "run-engine.sh"), "--help"],
@@ -721,6 +730,470 @@ class TestRealSystemSitePackagesVenv(unittest.TestCase):
             )
             self.assertEqual(wrapper_help.returncode, 0, wrapper_help.stderr)
             self.assertIn("--ibus", wrapper_help.stdout)
+
+
+class TestQualityAuditInstallerFixes(unittest.TestCase):
+    """Regression tests for R1 & R4 installer, uninstaller, XML, and script fixes."""
+
+    def test_uninstall_preserves_shared_prefix_siblings_and_removes_empty_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            shared_prefix = tmp / "shared_prefix"
+            (shared_prefix / "bin").mkdir(parents=True)
+            (shared_prefix / "bin" / "keep").write_text("keep-bin", encoding="utf-8")
+            (shared_prefix / "share").mkdir(parents=True)
+            (shared_prefix / "share" / "keep.txt").write_text("keep-share", encoding="utf-8")
+            other_model = shared_prefix / "models" / "other-model"
+            other_model.mkdir(parents=True)
+            (other_model / "weights.bin").write_bytes(b"OTHER")
+
+            comp_dir = tmp / "comp"
+            inst = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "install.sh"),
+                    "--prefix",
+                    str(shared_prefix),
+                    "--component-dir",
+                    str(comp_dir),
+                    "--skip-venv",
+                    "--skip-pip",
+                    "--skip-model",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(inst.returncode, 0, inst.stdout + "\n" + inst.stderr)
+
+            own_model = shared_prefix / "models" / "qitv-asr-tr-conformer"
+            own_model.mkdir(parents=True, exist_ok=True)
+            (own_model / "tokens.txt").write_text("tok", encoding="utf-8")
+
+            uninst = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "uninstall.sh"),
+                    "--prefix",
+                    str(shared_prefix),
+                    "--component-dir",
+                    str(comp_dir),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(uninst.returncode, 0, uninst.stdout + "\n" + uninst.stderr)
+
+            self.assertFalse((comp_dir / "voice-tr.xml").exists())
+            for artifact in (
+                "voice_on_linux",
+                "ibus",
+                "run-engine.sh",
+                "start-ibus.sh",
+                "uninstall.sh",
+                "pyproject.toml",
+                "requirements.txt",
+                "LICENSE",
+                "README.md",
+            ):
+                self.assertFalse((shared_prefix / artifact).exists(), artifact)
+            self.assertFalse(own_model.exists())
+
+            # Sibling files/directories remain completely intact
+            self.assertEqual((shared_prefix / "bin" / "keep").read_text(encoding="utf-8"), "keep-bin")
+            self.assertEqual((shared_prefix / "share" / "keep.txt").read_text(encoding="utf-8"), "keep-share")
+            self.assertEqual((other_model / "weights.bin").read_bytes(), b"OTHER")
+
+            # Shared --model-dir outside --prefix containing unrelated files must preserve them
+            shared_models = tmp / "shared_models"
+            shared_models.mkdir()
+            (shared_models / "unrelated_model.onnx").write_bytes(b"KEEP_MODEL")
+            (shared_models / "encoder.int8.onnx").write_bytes(b"OWN_ENC")
+            (shared_models / "encoder.int8.onnx.part").write_bytes(b"PART")
+            app_prefix = tmp / "app_prefix"
+            inst2 = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "install.sh"),
+                    "--prefix",
+                    str(app_prefix),
+                    "--component-dir",
+                    str(comp_dir),
+                    "--model-dir",
+                    str(shared_models),
+                    "--skip-venv",
+                    "--skip-pip",
+                    "--skip-model",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(inst2.returncode, 0, inst2.stdout + "\n" + inst2.stderr)
+            uninst2 = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "uninstall.sh"),
+                    "--prefix",
+                    str(app_prefix),
+                    "--component-dir",
+                    str(comp_dir),
+                    "--model-dir",
+                    str(shared_models),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(uninst2.returncode, 0, uninst2.stdout + "\n" + uninst2.stderr)
+            self.assertFalse(app_prefix.exists())
+            self.assertFalse((shared_models / "encoder.int8.onnx").exists())
+            self.assertFalse((shared_models / "encoder.int8.onnx.part").exists())
+            self.assertEqual((shared_models / "unrelated_model.onnx").read_bytes(), b"KEEP_MODEL")
+
+    def test_quoted_prefix_and_explicit_model_dir_with_spaces_and_quotes(self) -> None:
+        IBus = _load_gi_ibus()
+        from gi.repository import GLib
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            prefix = tmp / "my 'prefix' dir"
+            model_dir = tmp / "my 'model' dir"
+            comp_dir = tmp / "comp dir"
+
+            inst = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "install.sh"),
+                    "--prefix",
+                    str(prefix),
+                    "--component-dir",
+                    str(comp_dir),
+                    "--model-dir",
+                    str(model_dir),
+                    "--skip-venv",
+                    "--skip-pip",
+                    "--skip-model",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(inst.returncode, 0, inst.stdout + "\n" + inst.stderr)
+
+            comp = IBus.Component.new_from_file(str(comp_dir / "voice-tr.xml"))
+            exec_cmd = comp.get_exec()
+            ok, argv = GLib.shell_parse_argv(exec_cmd)
+            self.assertTrue(ok)
+            self.assertTrue(Path(argv[0]).is_file())
+            self.assertTrue(os.access(argv[0], os.X_OK))
+            self.assertEqual(
+                argv,
+                [str(prefix / "run-engine.sh"), "--ibus", "--model-dir", str(model_dir)],
+            )
+
+    def test_python_below_310_fails_before_creating_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_bin = tmp / "fake_bin"
+            fake_bin.mkdir()
+            fake_py = fake_bin / "python3"
+            fake_py.write_text(
+                f"""#!{sys.executable}
+import sys
+code = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[1] == "-c" else ""
+if "version_info" in code:
+    if "print(" in code:
+        print("3.9")
+    sys.exit(1)
+sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o755)
+            for tool in ("parec", "ibus"):
+                p = fake_bin / tool
+                p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            prefix = tmp / "must_not_be_created"
+            env = _isolated_env(
+                tmp,
+                extra={"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            )
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "install.sh"),
+                    "--prefix",
+                    str(prefix),
+                    "--component-dir",
+                    str(tmp / "comp"),
+                    "--skip-venv",
+                    "--skip-pip",
+                    "--skip-model",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("3.10", proc.stderr)
+            self.assertFalse(prefix.exists())
+
+    def test_setuptools_without_build_editable_routes_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            prefix = tmp / "u22_prefix"
+            comp_dir = tmp / "comp"
+            fake_pkg = tmp / "fake_site"
+            (fake_pkg / "setuptools").mkdir(parents=True)
+            (fake_pkg / "setuptools" / "__init__.py").write_text("", encoding="utf-8")
+            (fake_pkg / "setuptools" / "build_meta.py").write_text(
+                "# Simulated setuptools < 64 lacking build_editable\n",
+                encoding="utf-8",
+            )
+            pip_calls = tmp / "pip_calls.jsonl"
+            (fake_pkg / "pip").mkdir(parents=True)
+            (fake_pkg / "pip" / "__init__.py").write_text("", encoding="utf-8")
+            (fake_pkg / "pip" / "__main__.py").write_text(
+                f"""import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open({str(pip_calls)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if "-e" in args and "--no-build-isolation" in args:
+    sys.stderr.write("ERROR: missing build_editable hook\\n")
+    sys.exit(1)
+sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+
+            env = _isolated_env(
+                tmp,
+                extra={"PYTHONPATH": str(fake_pkg)},
+            )
+            inst = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "install.sh"),
+                    "--prefix",
+                    str(prefix),
+                    "--component-dir",
+                    str(comp_dir),
+                    "--skip-model",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(inst.returncode, 0, inst.stdout + "\n" + inst.stderr)
+            recorded = [
+                json.loads(line)
+                for line in pip_calls.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            editable_calls = [c for c in recorded if "-e" in c]
+            self.assertTrue(editable_calls)
+            self.assertNotIn("--no-build-isolation", editable_calls[0])
+
+    def test_restart_ibus_install_prints_summary_and_uninstall_restarts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            daemon_log = tmp / "daemon_calls.log"
+            comp_env_log = tmp / "daemon_comp_path.log"
+            fake_bin = tmp / "fake_bin"
+            fake_bin.mkdir()
+            daemon = fake_bin / "ibus-daemon"
+            daemon.write_text(
+                f"#!/usr/bin/env bash\necho \"$*\" >> {str(daemon_log)!r}\n"
+                f"printf '%s\\n' \"${{IBUS_COMPONENT_PATH:-}}\" >> {str(comp_env_log)!r}\nexit 0\n",
+                encoding="utf-8",
+            )
+            daemon.chmod(0o755)
+            ibus_cmd = fake_bin / "ibus"
+            ibus_cmd.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            ibus_cmd.chmod(0o755)
+
+            env = _isolated_env(
+                tmp,
+                extra={"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            )
+            prefix = tmp / "prefix"
+            comp_dir = tmp / "comp"
+            inst = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "install.sh"),
+                    "--prefix",
+                    str(prefix),
+                    "--component-dir",
+                    "comp",
+                    "--skip-venv",
+                    "--skip-pip",
+                    "--skip-model",
+                    "--restart-ibus",
+                ],
+                cwd=str(tmp),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(inst.returncode, 0, inst.stdout + "\n" + inst.stderr)
+            self.assertIn("Kurulum tamamlandı:", inst.stdout)
+            calls = daemon_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("-drx -t refresh", calls)
+            exported_paths = comp_env_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(
+                exported_paths[-1].startswith(f"{comp_dir.resolve()}:"),
+                f"Expected absolute component dir in IBUS_COMPONENT_PATH, got {exported_paths[-1]!r}",
+            )
+
+            uninst = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "uninstall.sh"),
+                    "--prefix",
+                    str(prefix),
+                    "--component-dir",
+                    str(comp_dir),
+                    "--restart-ibus",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(uninst.returncode, 0, uninst.stdout + "\n" + uninst.stderr)
+            calls_after = daemon_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("-drx", calls_after)
+
+    def test_start_ibus_ready_and_timeout_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_bin = tmp / "fake_bin"
+            fake_bin.mkdir()
+            ibus_log = tmp / "ibus.log"
+            count_file = tmp / "list_count"
+            state_file = tmp / "selected_engine"
+
+            daemon = fake_bin / "ibus-daemon"
+            daemon.write_text(
+                f"#!/usr/bin/env bash\necho \"DAEMON $*\" >> {str(ibus_log)!r}\nexit 0\n",
+                encoding="utf-8",
+            )
+            daemon.chmod(0o755)
+
+            ibus_cli = fake_bin / "ibus"
+            ibus_cli.write_text(
+                f"""#!/usr/bin/env bash
+echo "IBUS $*" >> {str(ibus_log)!r}
+if [[ "$1" == "list-engine" ]]; then
+    c=0
+    if [[ -f {str(count_file)!r} ]]; then
+        c="$(cat {str(count_file)!r})"
+    fi
+    c=$((c + 1))
+    echo "$c" > {str(count_file)!r}
+    if [[ "${{FAKE_IBUS_MODE:-ready}}" == "timeout" ]]; then
+        echo "language: en"
+        echo "  xkb:us::eng - English"
+        exit 0
+    fi
+    if [[ "$c" -ge 2 ]]; then
+        echo "language: tr"
+        echo "  voice-tr - Türkçe (Sesle Yazma)"
+    else
+        echo "language: en"
+        echo "  xkb:us::eng - English"
+    fi
+    exit 0
+elif [[ "$1" == "engine" ]]; then
+    if [[ $# -ge 2 ]]; then
+        echo "$2" > {str(state_file)!r}
+        exit 0
+    fi
+    cat {str(state_file)!r}
+    exit 0
+fi
+exit 0
+""",
+                encoding="utf-8",
+            )
+            ibus_cli.chmod(0o755)
+
+            env_ready = _isolated_env(
+                tmp,
+                extra={
+                    "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "VOICE_IBUS_WAIT_ATTEMPTS": "5",
+                    "VOICE_IBUS_WAIT_INTERVAL": "0.01",
+                    "FAKE_IBUS_MODE": "ready",
+                },
+            )
+            res_ready = subprocess.run(
+                [str(REPO_ROOT / "start-ibus.sh")],
+                cwd=str(tmp),
+                env=env_ready,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_ready.returncode, 0, res_ready.stdout + "\n" + res_ready.stderr)
+            self.assertIn("IBus aktif motor: voice-tr", res_ready.stdout)
+            self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "voice-tr")
+
+            # Timeout path when voice-tr never becomes discoverable
+            ibus_log.unlink()
+            count_file.unlink()
+            state_file.unlink()
+            env_timeout = dict(env_ready)
+            env_timeout["FAKE_IBUS_MODE"] = "timeout"
+            res_timeout = subprocess.run(
+                [str(REPO_ROOT / "start-ibus.sh")],
+                cwd=str(tmp),
+                env=env_timeout,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(res_timeout.returncode, 0)
+            self.assertIn("voice-tr", res_timeout.stderr)
+            self.assertFalse(state_file.exists())
+
+    def test_single_xml_template_source_and_find_pycache_cleanup(self) -> None:
+        from voice_on_linux import ibus_xml
+
+        self.assertFalse(hasattr(ibus_xml, "_FALLBACK_TEMPLATE"))
+        pkg_tpl = REPO_ROOT / "voice_on_linux" / "voice-tr.xml.in"
+        ibus_tpl = REPO_ROOT / "ibus" / "voice-tr.xml.in"
+        self.assertTrue(pkg_tpl.is_file())
+        self.assertTrue(ibus_tpl.is_file())
+        self.assertEqual(pkg_tpl.resolve(), ibus_tpl.resolve())
+
+        install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("find \"$PREFIX/voice_on_linux\"", install_sh)
+        self.assertNotIn("rglob(\"__pycache__\")", install_sh)
 
 
 if __name__ == "__main__":

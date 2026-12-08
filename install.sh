@@ -129,6 +129,10 @@ missing=()
 if ! command -v python3 >/dev/null 2>&1; then
     missing+=("python3 (Python >= 3.10)")
 else
+    if ! python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
+        py_ver="$(python3 -c "import sys; print('.'.join(map(str, sys.version_info[:2])))" 2>/dev/null || echo "unknown")"
+        missing+=("python3 >= 3.10 (bulunan: $py_ver)")
+    fi
     if ! python3 -c "import gi; gi.require_version('IBus', '1.0'); from gi.repository import IBus" >/dev/null 2>&1; then
         missing+=("python3-gi / gir1.2-ibus-1.0 (PyGObject IBus 1.0 bağlamaları)")
     fi
@@ -175,12 +179,7 @@ if [[ "$ABS_SRC" != "$ABS_PREFIX" ]]; then
         cp "$ABS_SRC/uninstall.sh" "$PREFIX/uninstall.sh"
     fi
 
-    python3 -c '
-import pathlib, shutil, sys
-root = pathlib.Path(sys.argv[1])
-for p in root.rglob("__pycache__"):
-    shutil.rmtree(p, ignore_errors=True)
-' "$PREFIX/voice_on_linux"
+    find "$PREFIX/voice_on_linux" -type d -name '__pycache__' -prune -exec rm -rf -- {} +
 fi
 
 chmod +x "$PREFIX/run-engine.sh" "$PREFIX/start-ibus.sh"
@@ -200,51 +199,73 @@ else
     PYTHON_BIN="$(command -v python3)"
 fi
 
+if [[ "$MODEL_DIR_EXPLICIT" -eq 1 ]]; then
+    MODEL_DIR="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$MODEL_DIR")"
+else
+    MODEL_DIR="$ABS_PREFIX/models/qitv-asr-tr-conformer"
+fi
+
 if [[ "$SKIP_PIP" -eq 0 ]]; then
     if [[ ! -x "$PREFIX/.venv/bin/python" ]]; then
         echo "Hata: pip kurulumu için '$PREFIX/.venv' gerekli (--skip-venv ile birlikte --skip-pip kullanın)." >&2
         exit 1
     fi
     "$PYTHON_BIN" -m pip install -r "$PREFIX/requirements.txt"
-    if "$PYTHON_BIN" -c "import setuptools" >/dev/null 2>&1; then
+    if "$PYTHON_BIN" -c "import sys, setuptools.build_meta as bm; sys.exit(0 if hasattr(bm, 'build_editable') else 1)" >/dev/null 2>&1; then
         "$PYTHON_BIN" -m pip install --no-deps --no-build-isolation -e "$PREFIX"
     else
-        "$PYTHON_BIN" -m pip install --no-deps -e "$PREFIX"
+        "$PYTHON_BIN" -m pip install --no-deps -e "$PREFIX" \
+            || "$PYTHON_BIN" -m pip install --no-deps --no-build-isolation "$PREFIX"
     fi
 fi
 
 if [[ "$SKIP_MODEL" -eq 0 ]]; then
-    PYTHONPATH="$PREFIX${PYTHONPATH:+:$PYTHONPATH}" \
+    PYTHONPATH="$ABS_PREFIX${PYTHONPATH:+:$PYTHONPATH}" \
         "$PYTHON_BIN" -m voice_on_linux.downloader --output-dir "$MODEL_DIR"
 fi
 
 mkdir -p "$COMPONENT_DIR"
-EXEC_CMD="$ABS_PREFIX/run-engine.sh --ibus"
-PYTHONPATH="$PREFIX${PYTHONPATH:+:$PYTHONPATH}" \
+ABS_COMPONENT_DIR="$(cd -P -- "$COMPONENT_DIR" && pwd -P)"
+if [[ "$MODEL_DIR_EXPLICIT" -eq 1 ]]; then
+    EXEC_CMD="$(PYTHONPATH="$ABS_PREFIX${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c '
+import sys
+from voice_on_linux.ibus_xml import build_exec_command
+print(build_exec_command(sys.argv[1], ibus=True, model_dir=sys.argv[2]))
+' "$ABS_PREFIX/run-engine.sh" "$MODEL_DIR")"
+else
+    EXEC_CMD="$(PYTHONPATH="$ABS_PREFIX${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c '
+import sys
+from voice_on_linux.ibus_xml import build_exec_command
+print(build_exec_command(sys.argv[1], ibus=True))
+' "$ABS_PREFIX/run-engine.sh")"
+fi
+PYTHONPATH="$ABS_PREFIX${PYTHONPATH:+:$PYTHONPATH}" \
     "$PYTHON_BIN" -m voice_on_linux.ibus_xml \
     --exec-path "$EXEC_CMD" \
-    --output "$COMPONENT_DIR/voice-tr.xml" \
+    --output "$ABS_COMPONENT_DIR/voice-tr.xml" \
     --validate
 
 if [[ "$RESTART_IBUS" -eq 1 ]]; then
     if command -v ibus-daemon >/dev/null 2>&1; then
-        export IBUS_COMPONENT_PATH="$COMPONENT_DIR:${IBUS_COMPONENT_PATH:-/usr/share/ibus/component}"
+        export IBUS_COMPONENT_PATH="$ABS_COMPONENT_DIR:${IBUS_COMPONENT_PATH:-/usr/share/ibus/component}"
         ibus-daemon -drx -t refresh
     else
         echo "Uyarı: --restart-ibus verildi ancak ibus-daemon bulunamadı." >&2
     fi
-else
-    echo ""
-    echo "Kurulum tamamlandı:"
-    echo "  Kurulum dizini : $PREFIX"
-    echo "  IBus XML       : $COMPONENT_DIR/voice-tr.xml"
-    echo "  Model dizini   : $MODEL_DIR"
-    echo ""
+fi
+
+echo ""
+echo "Kurulum tamamlandı:"
+echo "  Kurulum dizini : $PREFIX"
+echo "  IBus XML       : $COMPONENT_DIR/voice-tr.xml"
+echo "  Model dizini   : $MODEL_DIR"
+echo ""
+if [[ "$RESTART_IBUS" -eq 0 ]]; then
     echo "Not: Çalışan ibus-daemon otomatik olarak yeniden başlatılmadı."
     echo "IBus oturumunu bu bileşenle başlatmak için:"
     echo "  \"$PREFIX/start-ibus.sh\""
-    if [[ "$MODEL_DIR" != "$PREFIX/models/qitv-asr-tr-conformer" ]]; then
-        echo "Özel model dizini için ortam değişkeni:"
-        echo "  export IBUS_VOICE_MODEL_DIR=\"$MODEL_DIR\""
-    fi
+fi
+if [[ "$MODEL_DIR_EXPLICIT" -eq 1 ]]; then
+    echo "Özel model dizini IBus bileşenine eklendi; ortam değişkeni için:"
+    echo "  export IBUS_VOICE_MODEL_DIR=\"$MODEL_DIR\""
 fi
